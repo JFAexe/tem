@@ -8,14 +8,14 @@
 ```shell
 echo '
 [[- $files := list.New -]]
-[[- range $f := "pkg/**/*.go" | filepath.Walk true -]]
+[[- range $f := "**/*.yaml" | filepath.Walk true -]]
   [[- $files = $files | list.Append ( map
     "path" ( $f.RelPath | filepath.TrimExt )
     "data" ( $f.AbsPath | file | to.Bytes )
   ) -]]
 [[- end -]]
 ---
-[[ $files | list.SortBy "path" | data.ToYAML ]]
+[[ $files | list.SortBy "path" | yaml ]]
 ' | tem
 ```
 
@@ -79,4 +79,5 @@ go install -trimpath -ldflags "-s -w" github.com/JFAexe/tem/cmd/tem@latest
 </details>
 
 ## Functions
-[`// TODO`](pkg/template/functions/)
+
+Pakage doc on [pkg.go.dev](https://pkg.go.dev/github.com/JFAexe/pkg/template/funcs)
