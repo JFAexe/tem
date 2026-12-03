@@ -19,11 +19,13 @@ import (
 
 	_ "time/tzdata"
 
-	"github.com/erikgeiser/ctxio"
 	"github.com/urfave/cli/v3"
 
-	"github.com/JFAexe/tem/pkg/env"
-	"github.com/JFAexe/tem/pkg/template"
+	pkgcli "github.com/JFAexe/pkg/cli"
+	"github.com/JFAexe/pkg/env"
+	"github.com/JFAexe/pkg/env/dotenv"
+	"github.com/JFAexe/pkg/template"
+	"github.com/JFAexe/pkg/template/funcs"
 )
 
 var (
@@ -33,10 +35,16 @@ var (
 )
 
 const (
+	defaultLeftDelim  = "[["
+	defaultRightDelim = "]]"
+)
+
+const (
 	flagInput        = "input"
 	flagOutput       = "output"
 	flagDelimLeft    = "delim-left"
 	flagDelimRight   = "delim-right"
+	flagWebSafe      = "web-safe"
 	flagEnv          = "env"
 	flagEnvFile      = "env-file"
 	flagTemplateFile = "template-file"
@@ -45,7 +53,7 @@ const (
 var app = &cli.Command{
 	Name:    "tem",
 	Usage:   "tiny go template cli renderer",
-	Version: fmt.Sprintf("%s (%s) built using %s on %s", version, commit, runtime.Version(), date),
+	Version: fmt.Sprintf("%s (%s) built using %s at %s", version, commit, runtime.Version(), date),
 	Flags: []cli.Flag{
 		&cli.StringFlag{
 			Name:    flagInput,
@@ -71,7 +79,7 @@ var app = &cli.Command{
 			Name:    flagDelimLeft,
 			Aliases: []string{"l"},
 			Sources: cli.EnvVars("TEM_DELIM_LEFT"),
-			Value:   template.DefaultLeftDelim,
+			Value:   defaultLeftDelim,
 			Usage:   "left template delimiter\nresets to default if set to an empty string",
 			Config: cli.StringConfig{
 				TrimSpace: true,
@@ -81,11 +89,17 @@ var app = &cli.Command{
 			Name:    flagDelimRight,
 			Aliases: []string{"r"},
 			Sources: cli.EnvVars("TEM_DELIM_RIGHT"),
-			Value:   template.DefaultRightDelim,
+			Value:   defaultRightDelim,
 			Usage:   "right template delimiter\nresets to default if set to an empty string",
 			Config: cli.StringConfig{
 				TrimSpace: true,
 			},
+		},
+		&cli.BoolFlag{
+			Name:    flagWebSafe,
+			Aliases: []string{"w"},
+			Sources: cli.EnvVars("TEM_WEB_SAFE"),
+			Usage:   "enables web-safe template rendering\ngenerated values are html-escaped",
 		},
 		&cli.StringMapFlag{
 			Name:    flagEnv,
@@ -98,7 +112,7 @@ var app = &cli.Command{
 		&cli.StringSliceFlag{
 			Name:    flagEnvFile,
 			Aliases: []string{"f"},
-			Usage:   "list of .env file paths\nonly real paths are allowed",
+			Usage:   "list of .env file paths\nglobs are not allowed",
 			Config: cli.StringConfig{
 				TrimSpace: true,
 			},
@@ -127,58 +141,15 @@ var app = &cli.Command{
 			"Glob patterns support `**`, `{groups,...}` and `[classes]`",
 		},
 	},
-	CustomRootCommandHelpTemplate: strings.Join([]string{
-		"\n {{ .Name }} - {{ .Usage }}",
-		"Usage: {{ index .Metadata `name` }} [options] {{ if index .Metadata `exec` }}-- <command> [arguments]{{ end }}",
-		"Options:\n{{- range .VisibleFlags }}\n{{ .String | nindent 3 }}{{- end }}",
-		"Notes:\n{{- range index .Metadata `notes` }}\n {{ . | nindent 3 }}{{- end }}",
-		"Version: {{ .Version }}\n\n",
-	}, "\n\n "),
 	Action: run,
-}
-
-func init() {
-	cli.FlagStringer = func(f cli.Flag) string {
-		d, ok := f.(cli.DocGenerationFlag)
-		if !ok {
-			return ""
-		}
-
-		var b strings.Builder
-
-		for i, n := range f.Names() {
-			if i > 0 {
-				fmt.Fprint(&b, ", ")
-			}
-
-			fmt.Fprint(&b, strings.Repeat("-", min(max(len(n), 1), 2)), n)
-		}
-
-		if envs := d.GetEnvVars(); len(envs) > 0 {
-			fmt.Fprintf(&b, ", $%s", strings.Join(envs, ", $"))
-		}
-
-		if sl, ok := f.(cli.DocGenerationMultiValueFlag); ok && sl.IsMultiValueFlag() {
-			fmt.Fprintf(&b, " [%s, ...]", d.TypeName())
-		}
-
-		if d.IsDefaultVisible() {
-			if s := d.GetValue(); d.TakesValue() && s != "" {
-				fmt.Fprintf(&b, " (default: %s)", s)
-			}
-		}
-
-		if s := d.GetUsage(); s != "" {
-			fmt.Fprintf(&b, "\n\n  %s", strings.ReplaceAll(s, "\n", "\n  "))
-		}
-
-		return b.String()
-	}
 }
 
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
+
+	cli.RootCommandHelpTemplate = pkgcli.HelpTemplate
+	cli.FlagStringer = pkgcli.FlagStringer
 
 	if err := app.Run(ctx, os.Args); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -187,13 +158,14 @@ func main() {
 	}
 }
 
-func run(ctx context.Context, cmd *cli.Command) error {
+func run(ctx context.Context, cmd *cli.Command) (err error) {
 	var (
 		args        = cmd.Args().Slice()
 		inputPath   = cmd.String(flagInput)
 		outputPath  = cmd.String(flagOutput)
 		delimLeft   = cmd.String(flagDelimLeft)
 		delimRight  = cmd.String(flagDelimRight)
+		webSafe     = cmd.Bool(flagWebSafe)
 		envs        = cmd.StringMap(flagEnv)
 		envFiles    = cmd.StringSlice(flagEnvFile)
 		definitions = cmd.StringSlice(flagTemplateFile)
@@ -214,36 +186,21 @@ func run(ctx context.Context, cmd *cli.Command) error {
 		defer inputFile.Close() //nolint:errcheck
 	}
 
+	if outputPath = strings.TrimSpace(outputPath); outputPath != "" && outputPath != "-" {
+		if outputPath, err = filepath.Abs(outputPath); err != nil {
+			return fmt.Errorf("failed to get abs path for output file: %w", err)
+		}
+	}
+
 	rcx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	r, err := wrapFile(rcx, inputFile)
-	if err != nil {
-		return fmt.Errorf("failed to create input file reader: %w", err)
-	}
-
-	raw, err := io.ReadAll(r)
+	raw, err := io.ReadAll(pkgcli.ContextReader(rcx, inputFile))
 	if err != nil {
 		return fmt.Errorf("failed to read root template: %w", err)
 	}
 
-	if outputPath = strings.TrimSpace(outputPath); outputPath != "" && outputPath != "-" {
-		abs, err := filepath.Abs(outputPath)
-		if err != nil {
-			return fmt.Errorf("failed to get abs path for output file: %w", err)
-		}
-
-		if err := os.MkdirAll(filepath.Dir(abs), 0755); err != nil {
-			return fmt.Errorf("failed to create full path for output file: %w", err)
-		}
-
-		if outputFile, err = os.Create(abs); err != nil {
-			return fmt.Errorf("failed to create output file: %w", err)
-		}
-		defer outputFile.Close() //nolint:errcheck
-	}
-
-	if envs, err = env.ParseMap(envs); err != nil {
+	if envs, err = dotenv.ParseMap(envs); err != nil {
 		return fmt.Errorf("failed to parse raw env values: %w", err)
 	}
 
@@ -260,22 +217,43 @@ func run(ctx context.Context, cmd *cli.Command) error {
 		return fmt.Errorf("failed to update process environment: %w", err)
 	}
 
-	tpl := template.New(
-		fmt.Sprint("root_", strings.ToLower(rand.Text())),
-		template.WithDelims(delimLeft, delimRight),
+	if delimLeft = strings.TrimSpace(delimLeft); delimLeft == "" {
+		delimLeft = defaultLeftDelim
+	}
+
+	if delimRight = strings.TrimSpace(delimRight); delimRight == "" {
+		delimRight = defaultRightDelim
+	}
+
+	var (
+		tpl template.Executor
+		buf bytes.Buffer
+
+		name = fmt.Sprint("root_", strings.ToLower(rand.Text()))
 	)
 
-	if _, err := tpl.Parse(string(raw)); err != nil {
-		return fmt.Errorf("failed to parse root template: %w", err)
+	if webSafe {
+		tpl, err = initTemplate[template.HTMLRenderer](name, raw, definitions, delimLeft, delimRight)
+	} else {
+		tpl, err = initTemplate[template.TextRenderer](name, raw, definitions, delimLeft, delimRight)
 	}
 
-	if _, err := tpl.ParsePaths(definitions...); err != nil {
-		return fmt.Errorf("failed to parse template definitions: %w", err)
+	if err != nil {
+		return err
 	}
 
-	var buffer bytes.Buffer
+	if outputPath != "" && outputPath != "-" {
+		if err := os.MkdirAll(filepath.Dir(outputPath), 0755); err != nil {
+			return fmt.Errorf("failed to create full path for output file: %w", err)
+		}
 
-	if err := tpl.Execute(&buffer, make(map[string]any)); err != nil {
+		if outputFile, err = os.Create(outputPath); err != nil {
+			return fmt.Errorf("failed to create output file: %w", err)
+		}
+		defer outputFile.Close() //nolint:errcheck
+	}
+
+	if err := tpl.Execute(&buf, make(map[string]any)); err != nil {
 		if _, e := outputFile.Write(raw); e != nil {
 			err = errors.Join(err, fmt.Errorf("failed to write raw template to output: %w", e))
 		}
@@ -283,7 +261,7 @@ func run(ctx context.Context, cmd *cli.Command) error {
 		return fmt.Errorf("failed to execute template: %w", err)
 	}
 
-	if _, err = buffer.WriteTo(outputFile); err != nil {
+	if _, err = buf.WriteTo(outputFile); err != nil {
 		return fmt.Errorf("failed to write rendered template to output: %w", err)
 	}
 
@@ -332,40 +310,64 @@ func readDotEnvFile(ctx context.Context, path string) (env.Map, error) {
 	rcx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	r, err := wrapFile(rcx, file)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create env file reader: %w", err)
-	}
-
 	var envs env.Map
 
-	if err = env.NewDecoder(r, env.WithDecoderExpand(false)).Decode(&envs); err != nil {
+	if err = dotenv.NewDecoder(pkgcli.ContextReader(rcx, file), dotenv.WithDecoderExpand(false)).Decode(&envs); err != nil {
 		return nil, fmt.Errorf("failed to parse env file: %w", err)
 	}
 
 	return envs, nil
 }
 
-func wrapFile(ctx context.Context, file *os.File) (io.ReadCloser, error) {
-	if file == nil {
-		return nil, fmt.Errorf("nil file")
+func initTemplate[T template.Renderer](name string, root []byte, definitions []string, left, right string) (*template.Template[T], error) {
+	tpl := template.New[T](name)
+
+	tpl.Delims(left, right)
+
+	if _, err := tpl.Funcs(
+		funcs.ExtensionFunctions(),
+		funcs.UtilFunctions(),
+		funcs.TemplateFunctions(tpl.Underlying()),
+		funcs.FileFunctions(),
+		funcs.TypeNamespace(),
+		funcs.ConvertNamespace(),
+		funcs.PredicateNamespace(),
+		funcs.ListNamespace(),
+		funcs.MapNamespace(),
+		funcs.FilepathNamespace(),
+		funcs.PathNamespace(),
+		funcs.MathNamespace(),
+		funcs.RandomNamespace(),
+		funcs.RegexNamespace(),
+		funcs.RuneNamespace(),
+		funcs.StringNamespace(),
+		funcs.TimeNamespace(),
+		funcs.BytesizeNamespace(),
+		funcs.URLNamespace(),
+		funcs.IPNamespace(),
+		funcs.UUIDNamespace(),
+		funcs.HTMLNamespace(),
+		funcs.HashNamespace(),
+		funcs.Base32Namespace(),
+		funcs.Base64Namespace(),
+		funcs.HexNamespace(),
+		funcs.JSONNamespace(),
+		funcs.YAMLNamespace(),
+		funcs.TOMLNamespace(),
+		funcs.CSVNamespace(),
+		funcs.DotenvNamespace(env.Process),
+		funcs.EnvNamespace(env.Process),
+	); err != nil {
+		return nil, fmt.Errorf("failed to register template functions: %w", err)
 	}
 
-	info, err := file.Stat()
-	if err != nil {
-		return nil, err
+	if _, err := tpl.Parse(string(root)); err != nil {
+		return nil, fmt.Errorf("failed to parse root template: %w", err)
 	}
 
-	if info.Mode().IsRegular() {
-		return file, nil
+	if _, err := tpl.ParseOS(definitions...); err != nil && !errors.Is(err, template.ErrNoFiles) {
+		return nil, fmt.Errorf("failed to parse template definitions: %w", err)
 	}
 
-	r, err := ctxio.WrapFile(file)
-	if err != nil {
-		return nil, err
-	}
-
-	go func() { <-ctx.Done(); r.Close() }() //nolint:errcheck
-
-	return r, nil
+	return tpl, nil
 }
