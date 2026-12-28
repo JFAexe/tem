@@ -357,6 +357,9 @@ func initTemplate[T template.Renderer](name string, root []byte, definitions []s
 		funcs.CSVNamespace(),
 		funcs.DotenvNamespace(env.Process),
 		funcs.EnvNamespace(env.Process),
+		funcs.AgeNamespace(),
+		funcs.ArmorNamespace(),
+		funcs.MIMENamespace(),
 	); err != nil {
 		return nil, fmt.Errorf("failed to register template functions: %w", err)
 	}
